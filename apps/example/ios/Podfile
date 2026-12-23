@@ -57,6 +57,18 @@ target 'reactnativedeviceactivityexample' do
       :ccache_enabled => podfile_properties['apple.ccacheEnabled'] == 'true',
     )
 
+    # fmt 11's consteval format strings don't compile with Xcode 26.4+ clang. Remove once on a
+    # React Native version that ships a fixed fmt.
+    fmt_base = File.join(installer.sandbox.root, 'fmt', 'include', 'fmt', 'base.h')
+    if File.exist?(fmt_base)
+      contents = File.read(fmt_base)
+      patched = contents.gsub(/(#\s*define FMT_USE_CONSTEVAL) 1/, '\1 0')
+      if patched != contents
+        File.chmod(0644, fmt_base)
+        File.write(fmt_base, patched)
+      end
+    end
+
     # This is necessary for Xcode 14, because it signs resource bundles by default
     # when building for devices.
     installer.target_installation_results.pod_target_installation_results

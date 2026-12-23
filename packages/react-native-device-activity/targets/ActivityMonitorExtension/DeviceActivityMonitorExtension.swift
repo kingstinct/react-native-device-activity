@@ -71,6 +71,7 @@ class DeviceActivityMonitorExtension: DeviceActivityMonitor {
     CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
 
     if let actions = userDefaults?.array(forKey: triggeredBy) {
+      let httpRequestBudget = HttpRequestBudget.forTrigger(triggeredBy)
       actions.forEach { actionRaw in
         if let action = actionRaw as? [String: Any] {
           let skipIfAlreadyTriggeredAfter = action["skipIfAlreadyTriggeredAfter"] as? Double
@@ -112,7 +113,8 @@ class DeviceActivityMonitorExtension: DeviceActivityMonitor {
             executeGenericAction(
               action: action,
               placeholders: placeholders,
-              triggeredBy: triggeredBy
+              triggeredBy: triggeredBy,
+              httpRequestBudget: httpRequestBudget
             )
           }
         }

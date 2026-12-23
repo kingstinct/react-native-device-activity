@@ -26,6 +26,7 @@ React Native wrapper for Apple's Screen Time, Device Activity, and Family Contro
 - [Time tracking](#time-tracking)
 - [Block the shield](#block-the-shield)
 - [Web Content Filter Policy](#web-content-filter-policy)
+- [Sending HTTP requests from extensions](#sending-http-requests-from-extensions)
 - [Alternative Example: Blocking Apps for a Time Slot](#alternative-example-blocking-apps-for-a-time-slot)
   - [Key Concepts Explained](#key-concepts-explained)
 - [API Reference](#api-reference-the-list-is-not-exhaustive-yet-please-refer-to-the-typescript-types-for-the-full-list)
@@ -502,6 +503,76 @@ ReactNativeDeviceActivity.configureActions({
 Notes:
 - Apple currently limits `domains` and `exceptDomains` to 50 entries each (depending on selected filter policy).
 - Invalid or malformed policy input throws (for example: unknown `type`, missing required arrays, empty domains, or lists over the limit).
+
+## Sending HTTP requests from extensions
+
+The `sendHttpRequest` action lets the extensions notify a server, for example when a block starts or ends, or when the user taps a shield button. It works anywhere actions run: `configureActions` for every DeviceActivityMonitor callback (`intervalDidStart`, `intervalDidEnd`, `eventDidReachThreshold`, `intervalWillStartWarning`, `intervalWillEndWarning`, `eventWillReachThresholdWarning`) and the `actions` of a shield's `primary`/`secondary` button.
+
+```typescript
+ReactNativeDeviceActivity.configureActions({
+  activityName: "evening",
+  callbackName: "intervalDidStart",
+  actions: [
+    {
+      type: "sendHttpRequest",
+      url: "https://example.com/events?activity={activityName}",
+      options: {
+        method: "POST",
+        headers: { Authorization: "{userDefaults:apiToken}" },
+        body: {
+          state: "blocked",
+          activity: "{activityName}",
+          callback: "{callbackName}",
+          at: "{timestamp}",
+        },
+        timeoutMs: 5000,
+        id: "evening-start",
+      },
+    },
+  ],
+});
+
+ReactNativeDeviceActivity.updateShieldWithId(shieldConfiguration, {
+  primary: {
+    behavior: "close",
+    actions: [
+      { type: "resetBlocks" },
+      {
+        type: "sendHttpRequest",
+        url: "https://example.com/events",
+        options: { method: "POST", body: { state: "unblocked", at: "{timestamp}" } },
+      },
+    ],
+  },
+});
+```
+
+How it behaves:
+
+- `method` defaults to `POST` when a `body` is given, otherwise `GET` (`httpMethod` is still accepted for backwards compatibility). A body with an explicit `GET` or `HEAD` is dropped, logged, and noted in the record's `warnings`.
+- An object/array `body` is sent as compact JSON with `Content-Type: application/json`, a string body as `text/plain; charset=utf-8`; a `Content-Type` header overrides either.
+- The extension waits for the response (or `timeoutMs`, default 5000, max 15000) before the callback returns, since iOS ends the extension as soon as it does. Actions run in order, so later actions in the list wait too.
+- Shield buttons: the shield closes/defers only after the request is done, and stays unresponsive until then, so the timeout defaults to 2500ms and is capped at 5000ms there.
+- All `sendHttpRequest` actions of one callback share a time budget: 15000ms for DeviceActivityMonitor callbacks, 5000ms for a shield button. Each request gets at most what's left; once it's used up, later requests are skipped and recorded with `skipped: true` and `error: "skipped: budget"`.
+- A timed-out request may still have reached and been processed by the server; only the response was lost.
+- Only `http`/`https` URLs are sent; an invalid URL is logged and skipped.
+- There are no retries. Requests made while the device is offline fail.
+- The outcome is written to the app group UserDefaults under `lastHttpRequest`, and also under `lastHttpRequest_<id>` when `options.id` is set: `{ id, url, method, triggeredBy, startedAt, finishedAt, durationMs, statusCode?, error?, timedOut, skipped, warnings?, success }` (`HttpRequestRecord`). Read it with `userDefaultsGet("lastHttpRequest_evening-start")`.
+
+Placeholders (`{name}`) are replaced in the url, header values and all nested string values of the body. In the url, substituted values are percent-encoded (so `Google Maps` becomes `Google%20Maps` and `a&b#c?d` can't add query params); the rest of the url template is left as written. A url that is exactly `{userDefaults:key}` is used as stored. A header whose value is exactly `{userDefaults:key}` is left out (and noted in `warnings`) when that key has no value. Integral numbers from `{asNumber:name}` are written as `3`, not `3.0`, in headers and string bodies. A value that is exactly `{userDefaults:key}` is replaced with that string from the app group UserDefaults (handy for tokens set with `userDefaultsSet`), and a value that is exactly `{asNumber:name}` becomes a number; these two don't work inside a longer string.
+
+| Placeholder | Available in | Value |
+| --- | --- | --- |
+| `{timestamp}` | all actions | ISO 8601 time the action ran, e.g. `2026-12-23T18:00:00.123Z` |
+| `{timestampMs}` | all actions | Unix time in milliseconds |
+| `{triggeredBy}` | all actions | e.g. `actions_for_evening_intervalDidStart` or `shieldAction` |
+| `{activityName}`, `{callbackName}` | DeviceActivityMonitor callbacks | the activity and callback |
+| `{eventName}` | `eventDidReachThreshold`, `eventWillReachThresholdWarning` | the event name |
+| `{action}` | shield buttons | `primary` or `secondary` |
+| `{applicationName}`, `{webDomain}` | shield buttons | the shielded app or domain, when known |
+| `{familyActivitySelectionId}` | shield buttons | best matching selection id, if any |
+
+A placeholder without a value (for example `{eventName}` in `intervalDidStart`) is replaced with its own name.
 
 ## Alternative Example: Blocking Apps for a Time Slot
 

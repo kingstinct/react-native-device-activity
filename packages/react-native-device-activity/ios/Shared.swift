@@ -33,8 +33,6 @@ var userDefaults = UserDefaults(suiteName: appGroup)
 let logger = Logger(
   subsystem: Bundle.main.bundleIdentifier!, category: "react-native-device-activity")
 
-var task: URLSessionDataTask?
-
 @available(iOS 15.0, *)
 func updateShield(shieldId: String?, triggeredBy: String?, activitySelectionId: String?) {
   let shieldId = shieldId ?? "default"
@@ -106,9 +104,11 @@ func executeGenericAction(
   triggeredBy: String,
   applicationToken: ApplicationToken? = nil,
   webdomainToken: WebDomainToken? = nil,
-  categoryToken: ActivityCategoryToken? = nil
+  categoryToken: ActivityCategoryToken? = nil,
+  httpRequestBudget: HttpRequestBudget? = nil
 ) {
   let type = action["type"] as? String
+  let placeholders = withDefaultPlaceholders(placeholders, triggeredBy: triggeredBy)
 
   if let sleepBefore = action["sleepBefore"] as? Int {
     sleep(ms: sleepBefore)
@@ -265,10 +265,17 @@ func executeGenericAction(
     if let url = action["url"] as? String {
       let config = action["options"] as? [String: Any] ?? [:]
 
-      task = sendHttpRequest(with: url, config: config, placeholders: placeholders)
-
-      // required for it to have time to trigger before process/callback ends
-      sleep(ms: 1000)
+      // Blocks until the request completes or times out: extensions are torn down as soon as
+      // their callback returns, which would otherwise kill the request mid-flight.
+      sendHttpRequestAndWait(
+        url: url,
+        config: config,
+        placeholders: placeholders,
+        triggeredBy: triggeredBy,
+        budget: httpRequestBudget
+      )
+    } else {
+      logger.error("sendHttpRequest action is missing url")
     }
   } else if type == "startMonitoring" {
     if let activityName = action["activityName"] as? String,
@@ -372,62 +379,409 @@ func sendNotification(contents: [String: Any], placeholders: [String: String?]) 
   UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
 }
 
-// dataRequest which sends request to given URL and convert to Decodable Object
-func sendHttpRequest(with url: String, config: [String: Any], placeholders: [String: String?])
-  -> URLSessionDataTask {
-  // create the URL
-  let url = URL(string: url)!  // change the URL
+let HTTP_REQUEST_DEFAULT_TIMEOUT_MS = 5000
+let HTTP_REQUEST_MAX_TIMEOUT_MS = 15000
+// The shield stays on screen, unresponsive, until its actions finish, so keep that short
+let SHIELD_HTTP_REQUEST_DEFAULT_TIMEOUT_MS = 2500
+let SHIELD_HTTP_REQUEST_MAX_TIMEOUT_MS = 5000
+// Total time all sendHttpRequest actions of one callback may spend
+let HTTP_REQUEST_BUDGET_MS = 15000
+let SHIELD_HTTP_REQUEST_BUDGET_MS = 5000
+// Below this, a request isn't worth starting
+let HTTP_REQUEST_MIN_BUDGET_MS = 100
+let LAST_HTTP_REQUEST_KEY = "lastHttpRequest"
 
-  // create the session object
-  let session = URLSession.shared
+func iso8601StringWithFractionalSeconds(_ date: Date) -> String {
+  let formatter = ISO8601DateFormatter()
+  formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+  return formatter.string(from: date)
+}
 
-  // Now create the URLRequest object using the URL object
+func isShieldActionTrigger(_ triggeredBy: String) -> Bool {
+  return triggeredBy == "shieldAction"
+}
+
+// Placeholders available to every action, in addition to the ones passed by the callback.
+// Callback-provided values win if they use the same key.
+func withDefaultPlaceholders(_ placeholders: [String: String?], triggeredBy: String)
+  -> [String: String?] {
+  let now = Date()
+  let defaults: [String: String?] = [
+    "timestamp": iso8601StringWithFractionalSeconds(now),
+    "timestampMs": String(Int64((now.timeIntervalSince1970 * 1000).rounded())),
+    "triggeredBy": triggeredBy
+  ]
+
+  var retVal = placeholders
+  for (key, value) in defaults where !retVal.keys.contains(key) {
+    retVal.updateValue(value, forKey: key)
+  }
+  return retVal
+}
+
+// replacePlaceholdersInObject only looks at top-level strings; request bodies are often nested.
+func replacePlaceholdersDeep(_ value: Any, with placeholders: [String: String?]) -> Any {
+  if let dict = value as? [String: Any] {
+    var replaced = replacePlaceholdersInObject(dict, with: placeholders)
+    for (key, nested) in replaced where nested is [String: Any] || nested is [Any] {
+      replaced[key] = replacePlaceholdersDeep(nested, with: placeholders)
+    }
+    return replaced
+  }
+
+  if let array = value as? [Any] {
+    return array.map { replacePlaceholdersDeep($0, with: placeholders) }
+  }
+
+  if let string = value as? String {
+    // typed as Any: with [String: String], an {asNumber:} result can't be stored and is dropped
+    let wrapped: [String: Any] = ["value": string]
+    return replacePlaceholdersInObject(wrapped, with: placeholders)["value"] ?? string
+  }
+
+  return value
+}
+
+// Integral numbers without a trailing ".0", so "{asNumber:count}" in a header or string body
+// reads "3" rather than "3.0"
+func stringValue(_ value: Any) -> String {
+  if let string = value as? String {
+    return string
+  }
+  if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() {
+    let double = number.doubleValue
+    if double.isFinite, double == double.rounded(), abs(double) < 1e15 {
+      return String(Int64(double))
+    }
+    return "\(double)"
+  }
+  return "\(value)"
+}
+
+// Unreserved characters only, so a value can't break out of its path segment or query param
+let urlPlaceholderAllowedCharacters = CharacterSet(
+  charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+
+func replacePlaceholdersInUrl(_ template: String, with placeholders: [String: String?]) -> String {
+  // A url that is exactly "{userDefaults:key}" is a whole url stored by the app: use it as-is
+  let special = getTextToReplaceWithOptionalSpecialTreatment(template)
+  if special.specialTreatment == "userDefaults" {
+    return userDefaults?.string(forKey: special.textToReplace) ?? template
+  }
+
+  return placeholders.reduce(template) { url, placeholder in
+    let value = placeholder.value ?? placeholder.key
+    let encoded =
+      value.addingPercentEncoding(withAllowedCharacters: urlPlaceholderAllowedCharacters) ?? value
+    return url.replacingOccurrences(of: "{" + placeholder.key + "}", with: encoded)
+  }
+}
+
+func httpRequestTimeoutMs(config: [String: Any], triggeredBy: String = "") -> Int {
+  let isShield = isShieldActionTrigger(triggeredBy)
+  let defaultMs =
+    isShield ? SHIELD_HTTP_REQUEST_DEFAULT_TIMEOUT_MS : HTTP_REQUEST_DEFAULT_TIMEOUT_MS
+  let maxMs = isShield ? SHIELD_HTTP_REQUEST_MAX_TIMEOUT_MS : HTTP_REQUEST_MAX_TIMEOUT_MS
+
+  guard let timeoutMs = (config["timeoutMs"] as? NSNumber)?.intValue else {
+    return defaultMs
+  }
+  return min(max(timeoutMs, 1), maxMs)
+}
+
+// Shared by all sendHttpRequest actions of one callback, so a list of slow requests can't keep
+// the extension (or the shield) busy for longer than the budget.
+final class HttpRequestBudget {
+  private let lock = NSLock()
+  private var remaining: Int
+
+  init(totalMs: Int) {
+    remaining = totalMs
+  }
+
+  static func forTrigger(_ triggeredBy: String) -> HttpRequestBudget {
+    return HttpRequestBudget(
+      totalMs: isShieldActionTrigger(triggeredBy)
+        ? SHIELD_HTTP_REQUEST_BUDGET_MS : HTTP_REQUEST_BUDGET_MS)
+  }
+
+  var remainingMs: Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return remaining
+  }
+
+  func consume(ms: Int) {
+    lock.lock()
+    remaining = max(remaining - ms, 0)
+    lock.unlock()
+  }
+}
+
+struct PreparedHttpRequest {
+  var request: URLRequest
+  var warnings: [String]
+}
+
+func buildHttpRequest(
+  url urlString: String,
+  config: [String: Any],
+  placeholders: [String: String?]
+) -> PreparedHttpRequest? {
+  let resolvedUrl = replacePlaceholdersInUrl(urlString, with: placeholders)
+
+  guard let url = URL(string: resolvedUrl),
+    let scheme = url.scheme?.lowercased(),
+    scheme == "http" || scheme == "https",
+    !(url.host ?? "").isEmpty
+  else {
+    logger.error("sendHttpRequest: invalid url \(resolvedUrl, privacy: .public)")
+    return nil
+  }
+
+  var warnings: [String] = []
   var request = URLRequest(url: url)
 
-  if let httpMethod = config["httpMethod"] as? String {
-    request.httpMethod = httpMethod
-  }
+  let body = config["body"]
 
-  if let body = config["body"] as? [String: Any] {
-    let bodyWithPlaceholders = replacePlaceholdersInObject(body, with: placeholders)
-    request.httpBody = try? JSONSerialization.data(
-      withJSONObject: bodyWithPlaceholders, options: .prettyPrinted)
-  }
+  // `method` is what the TypeScript types expose, `httpMethod` is what older versions read
+  let explicitMethod = ((config["method"] as? String) ?? (config["httpMethod"] as? String))?
+    .uppercased()
+  let method = explicitMethod ?? (body != nil ? "POST" : "GET")
+  request.httpMethod = method
 
-  if let headers = config["headers"] as? [String: String] {
-    let headersWithPlaceholders = replacePlaceholdersInObject(headers, with: placeholders)
-    // merge with existing headers
-    request.allHTTPHeaderFields = request.allHTTPHeaderFields?.merging(
-      headersWithPlaceholders, uniquingKeysWith: { $1 })
-  }
+  var defaultContentType: String?
 
-  // create dataTask using the session object to send data to the server
-  let task = session.dataTask(
-    with: request,
-    completionHandler: { data, _, error in
+  if let body = body {
+    if method == "GET" || method == "HEAD" {
+      // URLSession fails or silently drops bodies on GET/HEAD
+      let warning = "Body dropped: \(method) requests can't have a body"
+      logger.error("sendHttpRequest: \(warning, privacy: .public)")
+      warnings.append(warning)
+    } else {
+      let replacedBody = replacePlaceholdersDeep(body, with: placeholders)
 
-      guard error == nil else {
-        return
+      if body is String {
+        request.httpBody = stringValue(replacedBody).data(using: .utf8)
+        defaultContentType = "text/plain; charset=utf-8"
+      } else if JSONSerialization.isValidJSONObject(replacedBody) {
+        request.httpBody = try? JSONSerialization.data(withJSONObject: replacedBody)
+        defaultContentType = "application/json"
+      } else {
+        let warning = "Body dropped: not a string or JSON-serializable object"
+        logger.error("sendHttpRequest: \(warning, privacy: .public)")
+        warnings.append(warning)
       }
+    }
+  }
 
-      guard let data = data else {
-        return
-      }
-
-      do {
-        // create json object from data
-        if let json = try JSONSerialization.jsonObject(with: data, options: .mutableContainers)
-          as? [String: Any] {
-          print(json)
+  if let headers = config["headers"] as? [String: Any] {
+    for (name, value) in headers {
+      if let template = value as? String {
+        let special = getTextToReplaceWithOptionalSpecialTreatment(template)
+        if special.specialTreatment == "userDefaults",
+          userDefaults?.string(forKey: special.textToReplace) == nil {
+          // sending the literal template (e.g. as Authorization) would be worse than nothing
+          let warning = "Header \(name) omitted: no UserDefaults value for \(special.textToReplace)"
+          logger.error("sendHttpRequest: \(warning, privacy: .public)")
+          warnings.append(warning)
+          continue
         }
-      } catch let error {
-        print(error.localizedDescription)
       }
-    })
+      let replaced = replacePlaceholdersInObject(["value": value], with: placeholders)["value"]
+      request.setValue(stringValue(replaced ?? value), forHTTPHeaderField: name)
+    }
+  }
 
+  if let defaultContentType = defaultContentType,
+    request.value(forHTTPHeaderField: "Content-Type") == nil {
+    request.setValue(defaultContentType, forHTTPHeaderField: "Content-Type")
+  }
+
+  return PreparedHttpRequest(request: request, warnings: warnings)
+}
+
+struct HttpRequestResult {
+  var statusCode: Int?
+  var error: String?
+  var timedOut: Bool
+  var skipped: Bool = false
+  var durationMs: Int
+  var warnings: [String] = []
+
+  var success: Bool {
+    if let statusCode = statusCode {
+      return (200..<300).contains(statusCode)
+    }
+    return false
+  }
+}
+
+// Written by URLSession's delegate queue, read by the waiting thread
+final class HttpResponseBox: @unchecked Sendable {
+  private let lock = NSLock()
+  private var statusCode: Int?
+  private var errorMessage: String?
+
+  func set(statusCode: Int?, errorMessage: String?) {
+    lock.lock()
+    self.statusCode = statusCode
+    self.errorMessage = errorMessage
+    lock.unlock()
+  }
+
+  func get() -> (statusCode: Int?, errorMessage: String?) {
+    lock.lock()
+    defer { lock.unlock() }
+    return (statusCode, errorMessage)
+  }
+}
+
+func persistHttpRequestResult(
+  result: HttpRequestResult,
+  id: String?,
+  url: String,
+  method: String,
+  triggeredBy: String,
+  startedAt: Date
+) {
+  var record: [String: Any] = [
+    "url": url,
+    "method": method,
+    "triggeredBy": triggeredBy,
+    "startedAt": iso8601StringWithFractionalSeconds(startedAt),
+    "finishedAt": iso8601StringWithFractionalSeconds(Date()),
+    "durationMs": result.durationMs,
+    "timedOut": result.timedOut,
+    "skipped": result.skipped,
+    "success": result.success
+  ]
+  if let statusCode = result.statusCode {
+    record["statusCode"] = statusCode
+  }
+  if let error = result.error {
+    record["error"] = error
+  }
+  if !result.warnings.isEmpty {
+    record["warnings"] = result.warnings
+  }
+  if let id = id {
+    record["id"] = id
+    userDefaults?.set(record, forKey: "\(LAST_HTTP_REQUEST_KEY)_\(id)")
+  }
+  userDefaults?.set(record, forKey: LAST_HTTP_REQUEST_KEY)
+}
+
+// Sends the request and blocks the calling thread until it completes or the timeout passes.
+// The completion handler runs on the session's own private queue, so waiting here can't
+// deadlock, whichever thread (including main) the extension callback runs on.
+@discardableResult
+func sendHttpRequestAndWait(
+  url: String,
+  config: [String: Any],
+  placeholders: [String: String?],
+  triggeredBy: String,
+  budget: HttpRequestBudget? = nil
+) -> HttpRequestResult {
+  let startedAt = Date()
+  let budget = budget ?? HttpRequestBudget.forTrigger(triggeredBy)
+  let remainingBudgetMs = budget.remainingMs
+  let timeoutMs = min(
+    httpRequestTimeoutMs(config: config, triggeredBy: triggeredBy), remainingBudgetMs)
+  let id = config["id"] as? String
+
+  func elapsedMs() -> Int {
+    return Int((Date().timeIntervalSince(startedAt) * 1000).rounded())
+  }
+
+  guard let prepared = buildHttpRequest(url: url, config: config, placeholders: placeholders)
+  else {
+    let result = HttpRequestResult(
+      statusCode: nil, error: "Invalid url", timedOut: false, durationMs: elapsedMs())
+    persistHttpRequestResult(
+      result: result, id: id, url: url, method: "", triggeredBy: triggeredBy,
+      startedAt: startedAt)
+    return result
+  }
+
+  let request = prepared.request
+  let method = request.httpMethod ?? "GET"
+  let resolvedUrl = request.url?.absoluteString ?? url
+
+  if remainingBudgetMs < HTTP_REQUEST_MIN_BUDGET_MS {
+    logger.error(
+      "sendHttpRequest: skipped \(resolvedUrl, privacy: .public), time budget for this callback used up"
+    )
+    let result = HttpRequestResult(
+      statusCode: nil, error: "skipped: budget", timedOut: false, skipped: true,
+      durationMs: 0, warnings: prepared.warnings)
+    persistHttpRequestResult(
+      result: result, id: id, url: resolvedUrl, method: method, triggeredBy: triggeredBy,
+      startedAt: startedAt)
+    return result
+  }
+
+  let configuration = URLSessionConfiguration.ephemeral
+  // the semaphore below enforces the real limit; these just keep URLSession from giving up first
+  let sessionTimeout = Double(timeoutMs) / 1000 + 1
+  configuration.timeoutIntervalForRequest = sessionTimeout
+  configuration.timeoutIntervalForResource = sessionTimeout
+  configuration.waitsForConnectivity = false
+
+  let delegateQueue = OperationQueue()
+  delegateQueue.maxConcurrentOperationCount = 1
+  let session = URLSession(
+    configuration: configuration, delegate: nil, delegateQueue: delegateQueue)
+
+  let semaphore = DispatchSemaphore(value: 0)
+  let response = HttpResponseBox()
+
+  let task = session.dataTask(with: request) { _, urlResponse, error in
+    response.set(
+      statusCode: (urlResponse as? HTTPURLResponse)?.statusCode,
+      errorMessage: error?.localizedDescription)
+    semaphore.signal()
+  }
+
+  logger.log(
+    "sendHttpRequest: \(method, privacy: .public) \(resolvedUrl, privacy: .public) (timeout \(timeoutMs)ms)"
+  )
   task.resume()
 
-  return task
+  let timedOut = semaphore.wait(timeout: .now() + .milliseconds(timeoutMs)) == .timedOut
+
+  if timedOut {
+    task.cancel()
+    session.invalidateAndCancel()
+  } else {
+    session.finishTasksAndInvalidate()
+  }
+
+  let (statusCode, errorMessage) = response.get()
+  let result = HttpRequestResult(
+    statusCode: timedOut ? nil : statusCode,
+    error: timedOut ? "Timed out after \(timeoutMs)ms" : errorMessage,
+    timedOut: timedOut,
+    durationMs: elapsedMs(),
+    warnings: prepared.warnings
+  )
+  budget.consume(ms: result.durationMs)
+
+  if result.success {
+    logger.log(
+      "sendHttpRequest: \(resolvedUrl, privacy: .public) responded \(result.statusCode ?? 0) in \(result.durationMs)ms"
+    )
+  } else {
+    logger.error(
+      "sendHttpRequest: \(resolvedUrl, privacy: .public) failed, status \(result.statusCode ?? 0), error \(result.error ?? "none", privacy: .public)"
+    )
+  }
+
+  persistHttpRequestResult(
+    result: result, id: id, url: resolvedUrl, method: method, triggeredBy: triggeredBy,
+    startedAt: startedAt)
+
+  return result
 }
 
 @available(iOS 15.0, *)

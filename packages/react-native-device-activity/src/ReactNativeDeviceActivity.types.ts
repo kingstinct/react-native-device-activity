@@ -217,6 +217,69 @@ export type NotificationPayload = {
   subtitle?: string;
 };
 
+export type SendHttpRequestOptions = {
+  /**
+   * Defaults to POST when a body is given, otherwise GET. A body given with an explicit GET or
+   * HEAD is dropped (with a warning in the stored record).
+   */
+  method?:
+    | "GET"
+    | "POST"
+    | "PUT"
+    | "PATCH"
+    | "DELETE"
+    | "HEAD"
+    | (string & Record<never, never>);
+  /**
+   * @deprecated use `method`. Still read when `method` is not set.
+   */
+  httpMethod?: string;
+  /**
+   * An object or array is sent as JSON with `Content-Type: application/json`, a string as
+   * `text/plain; charset=utf-8` (unless a Content-Type header is given). Placeholders are
+   * replaced in all nested string values.
+   */
+  body?: Record<string, any> | any[] | string;
+  /** Placeholders are replaced in header values. */
+  headers?: Record<string, string>;
+  /**
+   * How long the extension waits for the response before giving up. The extension callback
+   * doesn't return until the request completes or this passes. All requests of one callback
+   * share a time budget (15000ms, or 5000ms for shield buttons); once it's used up, later
+   * requests are skipped.
+   * @default 5000 (2500 for shield buttons)
+   * @max 15000 (5000 for shield buttons)
+   */
+  timeoutMs?: number;
+  /**
+   * When set, the outcome is also stored in the app group UserDefaults under
+   * `lastHttpRequest_<id>` (the latest request is always stored under `lastHttpRequest`).
+   */
+  id?: string;
+};
+
+/** Outcome of the latest `sendHttpRequest` action, as stored in the app group UserDefaults. */
+export type HttpRequestRecord = {
+  id?: string;
+  url: string;
+  method: string;
+  triggeredBy: string;
+  /** ISO 8601 */
+  startedAt: string;
+  /** ISO 8601 */
+  finishedAt: string;
+  durationMs: number;
+  statusCode?: number;
+  error?: string;
+  timedOut: boolean;
+  /** Not sent because the callback's time budget was used up (error is "skipped: budget") */
+  skipped: boolean;
+  /** e.g. a body dropped from a GET request, or a header omitted for a missing UserDefaults value */
+  warnings?: string[];
+  /** statusCode is 2xx */
+  success: boolean;
+};
+
 type CommonTypeParams = {
   sleepBefore?: number;
   sleepAfter?: number;
@@ -301,12 +364,13 @@ export type Action =
     } & CommonTypeParams)
   | ({
       type: "sendHttpRequest";
+      /**
+       * Placeholders like `{activityName}` or `{timestamp}` are replaced (values are
+       * percent-encoded), see the README. Only http and https URLs are accepted; anything else
+       * is logged and skipped.
+       */
       url: string;
-      options?: {
-        method?: "GET" | "POST" | "PUT" | "DELETE";
-        body?: Record<string, any>;
-        headers?: Record<string, string>;
-      };
+      options?: SendHttpRequestOptions;
     } & CommonTypeParams)
   | ({
       type: "setBadgeCount";

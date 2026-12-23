@@ -18,6 +18,8 @@ func handleShieldAction(
 ) -> ShieldActionResponse {
   logger.log("handleAction")
   if let actions = configForSelectedAction["actions"] as? [[String: Any]] {
+    // completionHandler runs only after these return, so the shield waits on any http request
+    let httpRequestBudget = HttpRequestBudget.forTrigger("shieldAction")
     for action in actions {
       executeGenericAction(
         action: action,
@@ -25,7 +27,8 @@ func handleShieldAction(
         triggeredBy: "shieldAction",
         applicationToken: applicationToken,
         webdomainToken: webdomainToken,
-        categoryToken: categoryToken
+        categoryToken: categoryToken,
+        httpRequestBudget: httpRequestBudget
       )
     }
   }
