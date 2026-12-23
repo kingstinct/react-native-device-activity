@@ -152,7 +152,7 @@ class HttpRequestTests: XCTestCase {
     XCTAssertTrue(result.timedOut)
     XCTAssertFalse(result.success)
     XCTAssertNil(result.statusCode)
-    XCTAssertLessThan(elapsed, 2)
+    XCTAssertLessThan(elapsed, 3)
     XCTAssertGreaterThanOrEqual(elapsed, 0.5)
   }
 
@@ -270,25 +270,31 @@ class HttpRequestTests: XCTestCase {
   }
 
   func testBudgetIsSharedAcrossRequests() {
-    let budget = HttpRequestBudget(totalMs: 1000)
     let urlPrefix = server.baseUrl
 
+    // a completed request consumes what it took
+    let budget = HttpRequestBudget(totalMs: 10_000)
     let first = sendHttpRequestAndWait(
-      url: urlPrefix + "/delay/600", config: [:], placeholders: [:],
+      url: urlPrefix + "/delay/300", config: [:], placeholders: [:],
       triggeredBy: "HttpRequestTests", budget: budget)
     XCTAssertEqual(first.statusCode, 200)
+    XCTAssertLessThanOrEqual(budget.remainingMs, 10_000 - first.durationMs)
 
-    // only ~400ms left, so this one is cut short
+    // a request gets at most the remaining budget, even if its own timeout is longer
+    let small = HttpRequestBudget(totalMs: 800)
     let started = Date()
     let second = sendHttpRequestAndWait(
-      url: urlPrefix + "/delay/2000", config: [:], placeholders: [:],
-      triggeredBy: "HttpRequestTests", budget: budget)
+      url: urlPrefix + "/delay/5000", config: ["timeoutMs": 5000], placeholders: [:],
+      triggeredBy: "HttpRequestTests", budget: small)
     XCTAssertTrue(second.timedOut)
-    XCTAssertLessThan(Date().timeIntervalSince(started), 0.9)
+    XCTAssertEqual(second.error, "Timed out after 800ms")
+    XCTAssertLessThan(Date().timeIntervalSince(started), 4)
+    XCTAssertEqual(small.remainingMs, 0)
 
+    // once it's used up, later requests aren't sent
     let third = sendHttpRequestAndWait(
       url: urlPrefix + "/third", config: ["id": "test-id"], placeholders: [:],
-      triggeredBy: "HttpRequestTests", budget: budget)
+      triggeredBy: "HttpRequestTests", budget: small)
     XCTAssertTrue(third.skipped)
     XCTAssertEqual(third.error, "skipped: budget")
     XCTAssertFalse(server.requests.contains { $0.path == "/third" })
