@@ -10,6 +10,11 @@
 import Foundation
 import Network
 
+// Set on the listener queue before `ready` is signalled, read after waiting on it
+private final class StartErrorBox: @unchecked Sendable {
+  var error: Error?
+}
+
 struct RecordedHttpRequest {
   let method: String
   let path: String
@@ -29,7 +34,8 @@ struct RecordedHttpRequest {
   }
 }
 
-final class LocalHttpServer {
+// State is guarded by `lock` or only touched on `queue`
+final class LocalHttpServer: @unchecked Sendable {
   private let listener: NWListener
   private let queue = DispatchQueue(label: "LocalHttpServer")
   private let lock = NSLock()
@@ -54,7 +60,7 @@ final class LocalHttpServer {
 
   func start() throws {
     let ready = DispatchSemaphore(value: 0)
-    var startError: Error?
+    let startError = StartErrorBox()
 
     listener.stateUpdateHandler = { [weak self] state in
       switch state {
@@ -62,7 +68,7 @@ final class LocalHttpServer {
         self?.port = self?.listener.port?.rawValue ?? 0
         ready.signal()
       case .failed(let error):
-        startError = error
+        startError.error = error
         ready.signal()
       default:
         break
@@ -78,8 +84,8 @@ final class LocalHttpServer {
         domain: "LocalHttpServer", code: 1, userInfo: [NSLocalizedDescriptionKey: "start timed out"]
       )
     }
-    if let startError = startError {
-      throw startError
+    if let error = startError.error {
+      throw error
     }
   }
 

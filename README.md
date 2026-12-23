@@ -549,14 +549,17 @@ ReactNativeDeviceActivity.updateShieldWithId(shieldConfiguration, {
 
 How it behaves:
 
-- `method` defaults to `GET` (`httpMethod` is still accepted for backwards compatibility).
-- An object/array `body` is sent as JSON with `Content-Type: application/json`, a string body as `text/plain; charset=utf-8`; a `Content-Type` header overrides either.
-- The extension waits for the response (or `timeoutMs`, default 5000, max 15000) before the callback returns, since iOS ends the extension as soon as it does. For shield buttons, the shield closes/defers only after the request is done. Actions run in order, so later actions in the list wait too.
+- `method` defaults to `POST` when a `body` is given, otherwise `GET` (`httpMethod` is still accepted for backwards compatibility). A body with an explicit `GET` or `HEAD` is dropped, logged, and noted in the record's `warnings`.
+- An object/array `body` is sent as compact JSON with `Content-Type: application/json`, a string body as `text/plain; charset=utf-8`; a `Content-Type` header overrides either.
+- The extension waits for the response (or `timeoutMs`, default 5000, max 15000) before the callback returns, since iOS ends the extension as soon as it does. Actions run in order, so later actions in the list wait too.
+- Shield buttons: the shield closes/defers only after the request is done, and stays unresponsive until then, so the timeout defaults to 2500ms and is capped at 5000ms there.
+- All `sendHttpRequest` actions of one callback share a time budget: 15000ms for DeviceActivityMonitor callbacks, 5000ms for a shield button. Each request gets at most what's left; once it's used up, later requests are skipped and recorded with `skipped: true` and `error: "skipped: budget"`.
+- A timed-out request may still have reached and been processed by the server; only the response was lost.
 - Only `http`/`https` URLs are sent; an invalid URL is logged and skipped.
 - There are no retries. Requests made while the device is offline fail.
-- The outcome is written to the app group UserDefaults under `lastHttpRequest`, and also under `lastHttpRequest_<id>` when `options.id` is set: `{ id, url, method, triggeredBy, startedAt, finishedAt, durationMs, statusCode?, error?, timedOut, success }` (`HttpRequestRecord`). Read it with `userDefaultsGet("lastHttpRequest_evening-start")`.
+- The outcome is written to the app group UserDefaults under `lastHttpRequest`, and also under `lastHttpRequest_<id>` when `options.id` is set: `{ id, url, method, triggeredBy, startedAt, finishedAt, durationMs, statusCode?, error?, timedOut, skipped, warnings?, success }` (`HttpRequestRecord`). Read it with `userDefaultsGet("lastHttpRequest_evening-start")`.
 
-Placeholders (`{name}`) are replaced in the url, header values and all nested string values of the body. A value that is exactly `{userDefaults:key}` is replaced with that string from the app group UserDefaults (handy for tokens set with `userDefaultsSet`), and a value that is exactly `{asNumber:name}` becomes a number; these two don't work inside a longer string.
+Placeholders (`{name}`) are replaced in the url, header values and all nested string values of the body. In the url, substituted values are percent-encoded (so `Google Maps` becomes `Google%20Maps` and `a&b#c?d` can't add query params); the rest of the url template is left as written. A url that is exactly `{userDefaults:key}` is used as stored. A header whose value is exactly `{userDefaults:key}` is left out (and noted in `warnings`) when that key has no value. Integral numbers from `{asNumber:name}` are written as `3`, not `3.0`, in headers and string bodies. A value that is exactly `{userDefaults:key}` is replaced with that string from the app group UserDefaults (handy for tokens set with `userDefaultsSet`), and a value that is exactly `{asNumber:name}` becomes a number; these two don't work inside a longer string.
 
 | Placeholder | Available in | Value |
 | --- | --- | --- |

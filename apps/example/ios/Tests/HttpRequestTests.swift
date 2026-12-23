@@ -256,6 +256,116 @@ class HttpRequestTests: XCTestCase {
     XCTAssertNotNil(merged["timestampMs"] ?? nil)
   }
 
+  func testShieldActionTimeoutDefaultsAndIsCapped() {
+    XCTAssertEqual(
+      httpRequestTimeoutMs(config: [:], triggeredBy: "shieldAction"),
+      SHIELD_HTTP_REQUEST_DEFAULT_TIMEOUT_MS)
+    XCTAssertEqual(
+      httpRequestTimeoutMs(config: ["timeoutMs": 999_999], triggeredBy: "shieldAction"),
+      SHIELD_HTTP_REQUEST_MAX_TIMEOUT_MS)
+    XCTAssertEqual(
+      httpRequestTimeoutMs(
+        config: ["timeoutMs": 999_999], triggeredBy: "actions_for_a_intervalDidStart"),
+      HTTP_REQUEST_MAX_TIMEOUT_MS)
+  }
+
+  func testBudgetIsSharedAcrossRequests() {
+    let budget = HttpRequestBudget(totalMs: 1000)
+    let urlPrefix = server.baseUrl
+
+    let first = sendHttpRequestAndWait(
+      url: urlPrefix + "/delay/600", config: [:], placeholders: [:],
+      triggeredBy: "HttpRequestTests", budget: budget)
+    XCTAssertEqual(first.statusCode, 200)
+
+    // only ~400ms left, so this one is cut short
+    let started = Date()
+    let second = sendHttpRequestAndWait(
+      url: urlPrefix + "/delay/2000", config: [:], placeholders: [:],
+      triggeredBy: "HttpRequestTests", budget: budget)
+    XCTAssertTrue(second.timedOut)
+    XCTAssertLessThan(Date().timeIntervalSince(started), 0.9)
+
+    let third = sendHttpRequestAndWait(
+      url: urlPrefix + "/third", config: ["id": "test-id"], placeholders: [:],
+      triggeredBy: "HttpRequestTests", budget: budget)
+    XCTAssertTrue(third.skipped)
+    XCTAssertEqual(third.error, "skipped: budget")
+    XCTAssertFalse(server.requests.contains { $0.path == "/third" })
+
+    let record = userDefaults?.dictionary(forKey: "\(LAST_HTTP_REQUEST_KEY)_test-id")
+    XCTAssertEqual(record?["skipped"] as? Bool, true)
+    XCTAssertEqual(record?["error"] as? String, "skipped: budget")
+  }
+
+  func testBodyWithoutMethodDefaultsToPost() {
+    send("/", ["body": ["a": 1]])
+    XCTAssertEqual(server.requests.first?.method, "POST")
+    XCTAssertEqual((server.requests.first?.jsonBody as? [String: Any])?["a"] as? Int, 1)
+  }
+
+  func testBodyIsDroppedForExplicitGetAndHead() {
+    for method in ["GET", "head"] {
+      let result = send("/", ["method": method, "body": ["a": 1], "id": "test-id"])
+      XCTAssertEqual(result.statusCode, 200)
+      XCTAssertEqual(result.warnings.count, 1, method)
+      let record = userDefaults?.dictionary(forKey: "\(LAST_HTTP_REQUEST_KEY)_test-id")
+      XCTAssertEqual((record?["warnings"] as? [String])?.count, 1, method)
+    }
+    XCTAssertEqual(server.requests.map { $0.method }, ["GET", "HEAD"])
+    XCTAssertTrue(server.requests.allSatisfy { $0.body.isEmpty })
+    XCTAssertNil(server.requests.first?.header("Content-Type"))
+  }
+
+  func testUrlPlaceholderValuesArePercentEncoded() {
+    send(
+      "/places/{name}?q={query}&literal=a%20b",
+      placeholders: ["name": "Google Maps", "query": "a&b#c?d"])
+    XCTAssertEqual(
+      server.requests.first?.path, "/places/Google%20Maps?q=a%26b%23c%3Fd&literal=a%20b")
+  }
+
+  func testUrlFromUserDefaultsIsUsedAsIs() {
+    userDefaults?.set(server.baseUrl + "/stored?x=1", forKey: "HTTP_TEST_URL")
+    defer { userDefaults?.removeObject(forKey: "HTTP_TEST_URL") }
+    let result = sendHttpRequestAndWait(
+      url: "{userDefaults:HTTP_TEST_URL}", config: [:], placeholders: [:],
+      triggeredBy: "HttpRequestTests")
+    XCTAssertEqual(result.statusCode, 200)
+    XCTAssertEqual(server.requests.first?.path, "/stored?x=1")
+  }
+
+  func testStringBodyAsNumber() {
+    send("/", ["method": "POST", "body": "{asNumber:count}"], placeholders: ["count": "3"])
+    send("/", ["method": "POST", "body": "{asNumber:count}"], placeholders: ["count": "2.5"])
+    XCTAssertEqual(server.requests.map { $0.stringBody }, ["3", "2.5"])
+  }
+
+  func testNumericHeaderValues() {
+    send(
+      "/", ["headers": ["X-Count": "{asNumber:count}", "X-Literal": 42]],
+      placeholders: ["count": "3"])
+    XCTAssertEqual(server.requests.first?.header("X-Count"), "3")
+    XCTAssertEqual(server.requests.first?.header("X-Literal"), "42")
+  }
+
+  func testHeaderWithMissingUserDefaultsValueIsOmitted() {
+    let result = send(
+      "/",
+      [
+        "headers": [
+          "Authorization": "{userDefaults:HTTP_TEST_MISSING}",
+          "X-Other": "kept"
+        ],
+        "id": "test-id"
+      ])
+    XCTAssertEqual(result.statusCode, 200)
+    XCTAssertNil(server.requests.first?.header("Authorization"))
+    XCTAssertEqual(server.requests.first?.header("X-Other"), "kept")
+    let record = userDefaults?.dictionary(forKey: "\(LAST_HTTP_REQUEST_KEY)_test-id")
+    XCTAssertEqual((record?["warnings"] as? [String])?.count, 1)
+  }
+
   func testWaitingOnMainThreadDoesNotDeadlock() {
     XCTAssertTrue(Thread.isMainThread)
     let result = send("/delay/200")
