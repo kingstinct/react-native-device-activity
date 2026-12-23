@@ -217,6 +217,60 @@ export type NotificationPayload = {
   subtitle?: string;
 };
 
+export type SendHttpRequestOptions = {
+  /** @default "GET" */
+  method?:
+    | "GET"
+    | "POST"
+    | "PUT"
+    | "PATCH"
+    | "DELETE"
+    | "HEAD"
+    | (string & Record<never, never>);
+  /**
+   * @deprecated use `method`. Still read when `method` is not set.
+   */
+  httpMethod?: string;
+  /**
+   * An object or array is sent as JSON with `Content-Type: application/json`, a string as
+   * `text/plain; charset=utf-8` (unless a Content-Type header is given). Placeholders are
+   * replaced in all nested string values.
+   */
+  body?: Record<string, any> | any[] | string;
+  /** Placeholders are replaced in header values. */
+  headers?: Record<string, string>;
+  /**
+   * How long the extension waits for the response before giving up. The extension callback
+   * doesn't return until the request completes or this passes.
+   * @default 5000
+   * @max 15000
+   */
+  timeoutMs?: number;
+  /**
+   * When set, the outcome is also stored in the app group UserDefaults under
+   * `lastHttpRequest_<id>` (the latest request is always stored under `lastHttpRequest`).
+   */
+  id?: string;
+};
+
+/** Outcome of the latest `sendHttpRequest` action, as stored in the app group UserDefaults. */
+export type HttpRequestRecord = {
+  id?: string;
+  url: string;
+  method: string;
+  triggeredBy: string;
+  /** ISO 8601 */
+  startedAt: string;
+  /** ISO 8601 */
+  finishedAt: string;
+  durationMs: number;
+  statusCode?: number;
+  error?: string;
+  timedOut: boolean;
+  /** statusCode is 2xx */
+  success: boolean;
+};
+
 type CommonTypeParams = {
   sleepBefore?: number;
   sleepAfter?: number;
@@ -301,12 +355,12 @@ export type Action =
     } & CommonTypeParams)
   | ({
       type: "sendHttpRequest";
+      /**
+       * Placeholders like `{activityName}` or `{timestamp}` are replaced, see the README.
+       * Only http and https URLs are accepted; anything else is logged and skipped.
+       */
       url: string;
-      options?: {
-        method?: "GET" | "POST" | "PUT" | "DELETE";
-        body?: Record<string, any>;
-        headers?: Record<string, string>;
-      };
+      options?: SendHttpRequestOptions;
     } & CommonTypeParams)
   | ({
       type: "setBadgeCount";
