@@ -129,7 +129,7 @@ jobs:
   swift-test:
     name: Swift Test (example project)
     runs-on: macos-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
